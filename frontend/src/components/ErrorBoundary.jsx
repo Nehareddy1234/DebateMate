@@ -11,6 +11,7 @@ export default class ErrorBoundary extends Component {
     }
 
     componentDidCatch(error, info) {
+        this.props.onError?.()
         console.error('[ErrorBoundary]', error, info?.componentStack)
     }
 
@@ -35,9 +36,8 @@ export default class ErrorBoundary extends Component {
                     <div style={{ fontSize: '1.4rem', fontWeight: 700 }}>
                         Something went wrong
                     </div>
-                    <p style={{ color: '#64748b', maxWidth: '420px', fontSize: '0.9rem' }}>
-                        An unexpected error interrupted the app. Your debates are
-                        saved server-side — reload to continue.
+                    <p style={{ color: 'var(--text-secondary)', maxWidth: '420px', fontSize: '0.9rem' }}>
+                        An unexpected error interrupted the app. Unsaved turns may be lost if you reload. Completed saves remain in your history.
                     </p>
                     <button
                         onClick={() => window.location.reload()}

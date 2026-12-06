@@ -1,546 +1,263 @@
-/**
- * useVoice.js (V7 — Complete Live Voice & Debate Orchestration)
- *
- * Coordinates:
- *  - WebSocket connection & handshake ({ topic, user_side, first_speaker, token })
- *  - Gapless Deepgram Aura-2 24 kHz TTS playback with AudioContext priming
- *  - 16 kHz Linear16 PCM mic capture & streaming with automatic sample rate downsampling
- *  - Live transcripts (interim vs finalized) & AI thinking/speaking state management
- *  - Coach Deck notes & tips extraction
- */
-
 import { useRef, useState, useCallback, useEffect } from 'react'
+import { micErrorMessage } from './useMicCheck'
 
 function getWsUrl() {
-    if (import.meta.env.VITE_WS_URL) {
-        return import.meta.env.VITE_WS_URL
+    if (import.meta.env.VITE_WS_URL) return import.meta.env.VITE_WS_URL
+    if (import.meta.env.VITE_API_URL) {
+        try { const u = new URL(import.meta.env.VITE_API_URL); return `${u.protocol === 'https:' ? 'wss:' : 'ws:'}//${u.host}/ws/debate` } catch { /* Use same origin. */ }
     }
-    const apiBase = import.meta.env.VITE_API_URL
-    if (apiBase) {
-        try {
-            const parsed = new URL(apiBase)
-            const proto = parsed.protocol === 'https:' ? 'wss:' : 'ws:'
-            return `${proto}//${parsed.host}/ws/debate`
-        } catch {
-            // fallback
-        }
-    }
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    return `${proto}//${window.location.host}/ws/debate`
+    return `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws/debate`
 }
-
-const MIC_SAMPLE_RATE = 16_000
-const PLAY_SAMPLE_RATE = 24_000
+const MIC_SAMPLE_RATE = 16000
+const PLAY_SAMPLE_RATE = 24000
 const CHUNK_INTERVAL_MS = 250
 
 export function useVoice({ token, onMessage } = {}) {
-    const wsRef = useRef(null)
-
-    const micCtxRef = useRef(null)
-    const playCtxRef = useRef(null)
-
-    const analyserRef = useRef(null)
-    const micStreamRef = useRef(null)
-    const processorRef = useRef(null)
-    const chunkBufRef = useRef([])
-    const intervalRef = useRef(null)
-
-    // Connection resilience & message tracking
-    const intentionalCloseRef = useRef(false)
-    const lastConfigRef = useRef(null)
-    const pendingMessagesRef = useRef([])
-    const backoffRef = useRef(1000)
-
-    // Gapless TTS playback scheduling
-    const nextStartTimeRef = useRef(0)
-    const pendingSourcesRef = useRef(0)
-    const streamEndedRef = useRef(false)
-
-    // Voice & Debate States
+    const wsRef = useRef(null), readyRef = useRef(false), activeRef = useRef(false)
+    const tokenRef = useRef(token), callbackRef = useRef(onMessage)
+    tokenRef.current = token; callbackRef.current = onMessage
+    const micCtxRef = useRef(null), playCtxRef = useRef(null), analyserRef = useRef(null)
+    const micRef = useRef({ generation: 0 }), chunkBufRef = useRef([])
+    const lastConfigRef = useRef(null), reconnectRef = useRef(null), connectRef = useRef(null)
+    const handshakeTimerRef = useRef(null), slowTimerRef = useRef(null), silenceRef = useRef(null)
+    const backoffRef = useRef(1000), everReadyRef = useRef(false)
+    const playbackRef = useRef({ generation: 0, sources: new Set(), next: 0, ended: false, bytes: 0 })
     const [connected, setConnected] = useState(false)
+    const [connectionState, setConnectionState] = useState('idle')
+    const [slowConnection, setSlowConnection] = useState(false)
     const [sessionId, setSessionId] = useState(null)
     const [micActive, setMicActive] = useState(false)
+    const [micPending, setMicPending] = useState(false)
     const [isUserSpeaking, setIsUserSpeaking] = useState(false)
     const [isAiSpeaking, setIsAiSpeaking] = useState(false)
     const [isAiThinking, setIsAiThinking] = useState(false)
-    const [notes, setNotes] = useState([])
-    const [tips, setTips] = useState([])
-    const [transcript, setTranscript] = useState([])
+    const [notes, setNotes] = useState([]), [tips, setTips] = useState([]), [transcript, setTranscript] = useState([])
+    const [error, setError] = useState(null), [sessionRestarted, setSessionRestarted] = useState(false)
+    const report = useCallback((kind, text) => { setError({ kind, text }); callbackRef.current?.({ type: 'error', text }) }, [])
 
-    // ── Audio playback priming ────────────────────────────────────
+    const clearPlayback = useCallback(() => {
+        const p = playbackRef.current
+        p.generation++
+        p.sources.forEach(source => { source.onended = null; try { source.stop() } catch { /* Already stopped. */ } source.disconnect() })
+        p.sources.clear(); p.next = 0; p.ended = true; p.bytes = 0
+        setIsAiSpeaking(false)
+    }, [])
     const primeAudio = useCallback(async () => {
         try {
-            if (!playCtxRef.current) {
+            if (!playCtxRef.current || playCtxRef.current.state === 'closed') {
                 const AudioCtx = window.AudioContext || window.webkitAudioContext
                 playCtxRef.current = new AudioCtx({ sampleRate: PLAY_SAMPLE_RATE })
             }
-            if (playCtxRef.current.state === 'suspended') {
-                await playCtxRef.current.resume()
-                console.log('[Audio] Playback AudioContext resumed')
-            }
-        } catch (err) {
-            console.warn('[Audio] Error priming AudioContext:', err)
-        }
-    }, [])
-
-    // ── Gapless PCM playback ──────────────────────────────────────
-    const _queueAudio = useCallback(async (arrayBuffer) => {
-        if (!playCtxRef.current) {
-            const AudioCtx = window.AudioContext || window.webkitAudioContext
-            playCtxRef.current = new AudioCtx({ sampleRate: PLAY_SAMPLE_RATE })
-        }
-        const ctx = playCtxRef.current
-        if (ctx.state === 'suspended') {
-            await ctx.resume()
-        }
-
+            if (playCtxRef.current.state === 'suspended') await playCtxRef.current.resume()
+        } catch { report('playback', 'Audio playback is blocked. Enable audio, or read the AI response in the transcript.') }
+    }, [report])
+    const queueAudio = useCallback(async buffer => {
+        const p = playbackRef.current, generation = p.generation
+        // Count arrival before the asynchronous resume, so audio_end cannot race it.
+        p.bytes += buffer.byteLength
         try {
-            const validLength = Math.floor(arrayBuffer.byteLength / 2) * 2
-            if (!validLength) return
-            const int16 = new Int16Array(arrayBuffer, 0, validLength / 2)
-            const float32 = new Float32Array(int16.length)
-            for (let i = 0; i < int16.length; i++) {
-                float32[i] = int16[i] / 32768
-            }
-
-            const audioBuffer = ctx.createBuffer(1, float32.length, PLAY_SAMPLE_RATE)
-            audioBuffer.copyToChannel(float32, 0)
-
+            await primeAudio()
+            if (!activeRef.current || generation !== p.generation) return
+            const ctx = playCtxRef.current
+            if (!ctx || ctx.state !== 'running') return
+            const length = Math.floor(buffer.byteLength / 2)
+            if (!length) return
+            const int16 = new Int16Array(buffer, 0, length), samples = new Float32Array(length)
+            for (let i = 0; i < length; i++) samples[i] = int16[i] / 32768
+            const audio = ctx.createBuffer(1, length, PLAY_SAMPLE_RATE)
+            audio.copyToChannel(samples, 0)
             const source = ctx.createBufferSource()
-            source.buffer = audioBuffer
-            source.connect(ctx.destination)
-
-            const startTime = Math.max(ctx.currentTime + 0.02, nextStartTimeRef.current)
-            nextStartTimeRef.current = startTime + audioBuffer.duration
-
-            pendingSourcesRef.current++
+            source.buffer = audio; source.connect(ctx.destination)
+            const at = Math.max(ctx.currentTime + .02, p.next)
+            p.next = at + audio.duration; p.sources.add(source)
             source.onended = () => {
-                pendingSourcesRef.current--
-                if (pendingSourcesRef.current === 0 && streamEndedRef.current) {
-                    setIsAiSpeaking(false)
-                }
+                p.sources.delete(source); source.disconnect()
+                if (generation === p.generation && !p.sources.size && p.ended) setIsAiSpeaking(false)
             }
-            source.start(startTime)
-        } catch (err) {
-            console.error('[Playback] Error decoding TTS audio:', err)
-        }
-    }, [])
+            source.start(at); setIsAiSpeaking(true)
+        } catch { report('playback', 'The reply could not play. Read it in the transcript and enable audio for the next reply.') }
+    }, [primeAudio, report])
 
-    // ── Mic capture ───────────────────────────────────────────────
-    const _stopMicInternal = useCallback(() => {
-        if (intervalRef.current) {
-            clearInterval(intervalRef.current)
-            intervalRef.current = null
-        }
-        processorRef.current?.disconnect()
-        micStreamRef.current?.getTracks().forEach((t) => t.stop())
-        processorRef.current = null
-        micStreamRef.current = null
+    const stopMic = useCallback((finishTurn = false) => {
+        const m = micRef.current
+        m.generation++; m.pending = false
+        clearInterval(m.interval); clearInterval(silenceRef.current)
+        const hadStream = !!m.stream
+        if (finishTurn && readyRef.current && wsRef.current?.readyState === WebSocket.OPEN && chunkBufRef.current.length) wsRef.current.send(mergeBuffers(chunkBufRef.current))
+        if (m.processor) { m.processor.onaudioprocess = null; m.processor.disconnect() }
+        m.source?.disconnect(); m.sink?.disconnect()
+        m.stream?.getTracks().forEach(t => { t.onended = null; t.stop() })
+        m.stream = null; m.processor = null; m.source = null; m.sink = null
         chunkBufRef.current = []
-    }, [])
-
-    const stopMic = useCallback(() => {
-        console.log('[Mic] Stopping mic...')
-        _stopMicInternal()
-        setMicActive(false)
-        setIsUserSpeaking(false)
-    }, [_stopMicInternal])
-
-    const startMic = useCallback(async () => {
-        if (micActive && micStreamRef.current) return
-        console.log('[Mic] Requesting microphone access...')
-
-        if (!navigator.mediaDevices?.getUserMedia) {
-            console.error('[Mic] getUserMedia not supported in this browser/environment')
-            return
+        setMicActive(false); setMicPending(false); setIsUserSpeaking(false)
+        // Let Flux detect the natural turn boundary after mute/PTT release.
+        // Only zero PCM is sent; the microphone has already been stopped.
+        if (finishTurn && hadStream && readyRef.current) {
+            let remaining = 22
+            silenceRef.current = setInterval(() => {
+                if (!readyRef.current || wsRef.current?.readyState !== WebSocket.OPEN || remaining-- <= 0) { clearInterval(silenceRef.current); return }
+                wsRef.current.send(new ArrayBuffer(MIC_SAMPLE_RATE * 2 * CHUNK_INTERVAL_MS / 1000))
+            }, CHUNK_INTERVAL_MS)
         }
-
+    }, [])
+    const startMic = useCallback(async () => {
+        const m = micRef.current
+        if (!activeRef.current || !readyRef.current || m.stream || m.pending) return
+        clearInterval(silenceRef.current)
+        const generation = ++m.generation
+        m.pending = true; setMicPending(true)
+        setError(previous => previous?.kind === 'mic' || previous?.kind === 'stt' ? null : previous)
         try {
-            if (!micCtxRef.current) {
-                console.log(`[Mic] Creating mic AudioContext at ${MIC_SAMPLE_RATE}Hz`)
+            if (!navigator.mediaDevices?.getUserMedia) { report('mic', 'Microphone access requires a supported browser on HTTPS or localhost.'); return }
+            const deviceId = lastConfigRef.current?.deviceId
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: deviceId ? { exact: deviceId } : undefined, sampleRate: MIC_SAMPLE_RATE, channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
+            if (generation !== m.generation || !readyRef.current || !activeRef.current) { stream.getTracks().forEach(t => t.stop()); return }
+            m.stream = stream
+            if (!micCtxRef.current || micCtxRef.current.state === 'closed') {
                 const AudioCtx = window.AudioContext || window.webkitAudioContext
                 micCtxRef.current = new AudioCtx({ sampleRate: MIC_SAMPLE_RATE })
             }
-            if (micCtxRef.current.state === 'suspended') {
-                await micCtxRef.current.resume()
-                console.log('[Mic] Mic AudioContext resumed')
-            }
-
             const ctx = micCtxRef.current
-
-            if (!analyserRef.current) {
-                const analyser = ctx.createAnalyser()
-                analyser.fftSize = 256
-                analyserRef.current = analyser
-            }
-
-            const stream = await navigator.mediaDevices.getUserMedia({
-                audio: {
-                    sampleRate: MIC_SAMPLE_RATE,
-                    channelCount: 1,
-                    echoCancellation: true,
-                    noiseSuppression: true,
-                    autoGainControl: true,
-                },
-            })
-            micStreamRef.current = stream
-            console.log('[Mic] MediaStream acquired:', stream.getTracks()[0]?.label || 'Microphone')
-
-            const source = ctx.createMediaStreamSource(stream)
-            source.connect(analyserRef.current)
-
-            const processor = ctx.createScriptProcessor(4096, 1, 1)
-            processorRef.current = processor
-
-            processor.onaudioprocess = (e) => {
-                let float32 = e.inputBuffer.getChannelData(0)
-
-                // Downsample if browser ignores 16 kHz request
-                if (ctx.sampleRate !== MIC_SAMPLE_RATE) {
-                    float32 = _downsample(float32, ctx.sampleRate, MIC_SAMPLE_RATE)
-                }
-
-                // Float32 -> Int16 PCM
-                const int16 = new Int16Array(float32.length)
-                for (let i = 0; i < float32.length; i++) {
-                    int16[i] = Math.max(-32768, Math.min(32767, Math.round(float32[i] * 32767)))
-                }
-                chunkBufRef.current.push(int16.buffer)
-
-                // User speaking RMS estimation
+            if (ctx.state === 'suspended') await ctx.resume()
+            if (generation !== m.generation) return
+            analyserRef.current = ctx.createAnalyser(); analyserRef.current.fftSize = 256
+            m.source = ctx.createMediaStreamSource(stream); m.source.connect(analyserRef.current)
+            m.processor = ctx.createScriptProcessor(4096, 1, 1)
+            m.processor.onaudioprocess = e => {
+                if (generation !== m.generation || !readyRef.current) return
+                let samples = e.inputBuffer.getChannelData(0)
+                if (ctx.sampleRate !== MIC_SAMPLE_RATE) samples = downsample(samples, ctx.sampleRate, MIC_SAMPLE_RATE)
+                const pcm = new Int16Array(samples.length)
                 let sum = 0
-                for (let i = 0; i < float32.length; i++) sum += float32[i] ** 2
-                const rms = Math.sqrt(sum / float32.length)
-                setIsUserSpeaking(rms > 0.012)
+                for (let i = 0; i < samples.length; i++) { pcm[i] = Math.max(-32768, Math.min(32767, Math.round(samples[i] * 32767))); sum += samples[i] ** 2 }
+                chunkBufRef.current.push(pcm.buffer)
+                setIsUserSpeaking(Math.sqrt(sum / samples.length) > .012)
             }
-
-            // Route processor to silent destination
-            const silentSink = ctx.createGain()
-            silentSink.gain.value = 0
-            source.connect(processor)
-            processor.connect(silentSink)
-            silentSink.connect(ctx.destination)
-
-            let loggedFirstChunk = false
-            intervalRef.current = setInterval(() => {
-                if (!chunkBufRef.current.length) return
-                if (wsRef.current?.readyState !== WebSocket.OPEN) return
-
-                const merged = _mergeBuffers(chunkBufRef.current)
-                chunkBufRef.current = []
-                wsRef.current.send(merged)
-
-                if (!loggedFirstChunk) {
-                    loggedFirstChunk = true
-                    console.log(`[Mic] First PCM chunk sent: ${merged.byteLength} bytes`)
-                }
+            m.sink = ctx.createGain(); m.sink.gain.value = 0
+            m.source.connect(m.processor); m.processor.connect(m.sink); m.sink.connect(ctx.destination)
+            m.interval = setInterval(() => {
+                if (!readyRef.current || wsRef.current?.readyState !== WebSocket.OPEN) { chunkBufRef.current = []; return }
+                if (chunkBufRef.current.length) { wsRef.current.send(mergeBuffers(chunkBufRef.current)); chunkBufRef.current = [] }
             }, CHUNK_INTERVAL_MS)
-
+            stream.getAudioTracks()[0].onended = () => { stopMic(); report('mic', 'Microphone disconnected. Reconnect your device, then try again.') }
             setMicActive(true)
-            console.log('[Mic] Mic active and streaming')
-        } catch (e) {
-            console.error('[Mic] Error accessing microphone:', e)
-            const guidance =
-                e.name === 'NotAllowedError'
-                    ? 'Microphone access denied. Please allow mic access in your browser.'
-                    : e.name === 'NotFoundError'
-                        ? 'No microphone found. Please connect a microphone.'
-                        : `Microphone error: ${e.message || e.name}`
-            onMessage?.({ type: 'error', text: guidance })
-        }
-    }, [micActive, onMessage])
+        } catch (e) { if (generation === m.generation) { stopMic(); report('mic', micErrorMessage(e)) } }
+        finally { if (generation === m.generation) { m.pending = false; setMicPending(false) } }
+    }, [report, stopMic])
 
-    // ── WebSocket setup ───────────────────────────────────────────
-    const connect = useCallback(({ topic, user_side, user_role, first_speaker = 'AI' }) => {
-        if (wsRef.current?.readyState === WebSocket.OPEN) {
-            console.log('[WS] Already open, skipping connect.')
-            return
-        }
-
-        intentionalCloseRef.current = false
-        lastConfigRef.current = { topic, user_side, user_role, first_speaker }
-
-        const wsUrl = getWsUrl()
-        console.log(`[WS] Connecting to ${wsUrl}...`)
-        const ws = new WebSocket(wsUrl)
-        ws.binaryType = 'arraybuffer'
-        wsRef.current = ws
-
+    const connect = useCallback(config => {
+        if (!activeRef.current) return
+        clearTimeout(reconnectRef.current); clearTimeout(handshakeTimerRef.current); clearTimeout(slowTimerRef.current)
+        readyRef.current = false; setConnected(false)
+        setConnectionState(everReadyRef.current ? 'reconnecting' : 'connecting')
+        const previous = wsRef.current; wsRef.current = null; previous?.close()
+        let ws
+        try { ws = new WebSocket(getWsUrl()) } catch { setConnectionState('failed'); report('connection', 'Could not open the voice connection. Check your connection and try again.'); return }
+        wsRef.current = ws; ws.binaryType = 'arraybuffer'
+        slowTimerRef.current = setTimeout(() => { if (wsRef.current === ws && !readyRef.current) setSlowConnection(true) }, 8000)
+        handshakeTimerRef.current = setTimeout(() => { if (wsRef.current === ws && !readyRef.current) ws.close() }, 70000)
         ws.onopen = () => {
-            console.log('[WS] Connected successfully.')
-            setConnected(true)
-
-            const activeToken = token || localStorage.getItem('dm_token') || undefined
-            const payload = {
-                type: 'start_debate',
-                topic: topic || 'General Debate',
-                user_side: user_side || user_role || 'Pro',
-                first_speaker: String(first_speaker).toLowerCase() === 'ai' ? 'AI' : 'User',
-                token: activeToken,
-            }
-            console.log('[WS] Sending debate handshake:', payload)
-            ws.send(JSON.stringify(payload))
-
-            while (pendingMessagesRef.current.length) {
-                ws.send(JSON.stringify(pendingMessagesRef.current.shift()))
-            }
-            backoffRef.current = 1000
+            if (wsRef.current !== ws || !activeRef.current) return
+            // JWT stays in the first frame, never in the URL or console.
+            ws.send(JSON.stringify({ type: 'start_debate', topic: config.topic, user_side: config.user_side || 'Pro', first_speaker: config.first_speaker || 'AI', token: tokenRef.current || localStorage.getItem('dm_token') || '' }))
         }
-
-        ws.onmessage = (event) => {
-            if (event.data instanceof ArrayBuffer) {
-                _queueAudio(event.data)
-                return
-            }
-
-            try {
-                const msg = JSON.parse(event.data)
-
-                switch (msg.type) {
-                    case 'ready':
-                    case 'setup_ack':
-                        if (msg.session_id) {
-                            setSessionId(msg.session_id)
-                        }
-                        break
-
-                    case 'ai_thinking_start':
-                        setIsAiThinking(true)
-                        break
-
-                    case 'ai_thinking_end':
-                        setIsAiThinking(false)
-                        break
-
-                    case 'audio_start':
-                    case 'ai_speaking_start':
-                        nextStartTimeRef.current = 0
-                        streamEndedRef.current = false
-                        pendingSourcesRef.current = 0
-                        setIsAiSpeaking(true)
-                        break
-
-                    case 'audio_end':
-                    case 'ai_speaking_end':
-                        streamEndedRef.current = true
-                        if (pendingSourcesRef.current === 0) {
-                            setIsAiSpeaking(false)
-                        }
-                        break
-
-                    case 'agent_response': {
-                        const rebuttal = msg.rebuttal || msg.text || ''
-                        if (rebuttal) {
-                            const aiTurn = {
-                                id: `ai-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-                                speaker: 'ai',
-                                text: rebuttal,
-                                isPartial: false,
-                                timestamp: Date.now(),
-                            }
-                            setTranscript((prev) => [...prev.filter((l) => !l.isPartial), aiTurn])
-                        }
-
-                        if (Array.isArray(msg.notes) && msg.notes.length) {
-                            setNotes(msg.notes)
-                        } else if (msg.sticky_note) {
-                            setNotes((prev) =>
-                                prev.includes(msg.sticky_note) ? prev : [...prev, msg.sticky_note]
-                            )
-                        }
-
-                        if (msg.coaching_tip || msg.tip) {
-                            const tipText = msg.coaching_tip || msg.tip
-                            setTips((prev) =>
-                                prev.includes(tipText) ? prev : [...prev, tipText]
-                            )
-                        }
-                        break
-                    }
-
-                    case 'partial_transcript':
-                        if (msg.text) {
-                            setTranscript((prev) => {
-                                const nonPartials = prev.filter((l) => !l.isPartial)
-                                return [
-                                    ...nonPartials,
-                                    {
-                                        id: 'partial-user',
-                                        speaker: msg.speaker || 'user',
-                                        text: msg.text,
-                                        isPartial: true,
-                                        timestamp: Date.now(),
-                                    },
-                                ]
-                            })
-                        }
-                        break
-
-                    case 'transcript':
-                        if (msg.text) {
-                            setTranscript((prev) => {
-                                const nonPartials = prev.filter((l) => !l.isPartial)
-                                return [
-                                    ...nonPartials,
-                                    {
-                                        id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-                                        speaker: msg.speaker || 'user',
-                                        text: msg.text,
-                                        isPartial: false,
-                                        timestamp: Date.now(),
-                                    },
-                                ]
-                            })
-                        }
-                        break
-
-                    case 'error':
-                        console.error('[WS] Server error:', msg.text)
-                        break
-
-                    default:
-                        break
+        ws.onmessage = event => {
+            if (wsRef.current !== ws || !activeRef.current) return
+            if (event.data instanceof ArrayBuffer) { queueAudio(event.data); return }
+            let msg
+            try { msg = JSON.parse(event.data) } catch { return }
+            switch (msg.type) {
+                case 'setup_ack': {
+                    if (readyRef.current) break
+                    clearTimeout(handshakeTimerRef.current); clearTimeout(slowTimerRef.current)
+                    const restarting = everReadyRef.current
+                    readyRef.current = true; everReadyRef.current = true; backoffRef.current = 1000
+                    setConnected(true); setConnectionState('connected'); setSlowConnection(false); setSessionId(msg.session_id); setError(null)
+                    if (restarting) setSessionRestarted(true)
+                    if (!restarting) startMic() // Reconnect never silently resumes capture.
+                    break
                 }
-
-                onMessage?.(msg)
-            } catch (e) {
-                console.warn('[WS] Non-JSON text:', event.data)
-            }
-        }
-
-        ws.onclose = (e) => {
-            console.log(`[WS] Closed. Code=${e.code}, Reason=${e.reason}`)
-            setConnected(false)
-            setMicActive(false)
-            setIsAiSpeaking(false)
-            setIsAiThinking(false)
-
-            if (intentionalCloseRef.current || e.code === 4001) return
-            const delay = backoffRef.current
-            backoffRef.current = Math.min(delay * 2, 30000)
-            console.log(`[WS] Reconnecting in ${delay}ms...`)
-            setTimeout(() => {
-                if (!intentionalCloseRef.current) {
-                    connect(lastConfigRef.current || {})
+                case 'ai_thinking_start': setIsAiThinking(true); break
+                case 'ai_thinking_end': setIsAiThinking(false); break
+                case 'audio_start':
+                case 'ai_speaking_start': playbackRef.current.ended = false; playbackRef.current.bytes = 0; break
+                case 'audio_end':
+                case 'ai_speaking_end':
+                    playbackRef.current.ended = true
+                    if (!playbackRef.current.sources.size) setIsAiSpeaking(false)
+                    if (!playbackRef.current.bytes) report('playback', 'No spoken audio arrived for this reply. Read the transcript; try enabling audio for the next reply.')
+                    break
+                case 'agent_response': {
+                    const text = msg.rebuttal || msg.text
+                    if (text) setTranscript(prev => [...prev.filter(l => !l.isPartial), { id: crypto.randomUUID(), speaker: 'ai', text, timestamp: Date.now(), isPartial: false }])
+                    if (Array.isArray(msg.notes) && msg.notes.length) setNotes(msg.notes)
+                    else if (msg.sticky_note) setNotes(prev => prev.includes(msg.sticky_note) ? prev : [...prev, msg.sticky_note])
+                    const tip = msg.coaching_tip || msg.tip
+                    if (tip) setTips(prev => prev.includes(tip) ? prev : [...prev, tip])
+                    break
                 }
-            }, delay)
+                case 'partial_transcript':
+                case 'transcript':
+                    if (msg.text) setTranscript(prev => [...prev.filter(l => !l.isPartial), { id: msg.type === 'partial_transcript' ? 'partial-user' : crypto.randomUUID(), speaker: msg.speaker || 'user', text: msg.text, timestamp: Date.now(), isPartial: msg.type === 'partial_transcript' }])
+                    break
+                case 'error': report(msg.text?.startsWith('Speech recognition') ? 'stt' : 'server', msg.text || 'The voice service encountered an error.'); break
+                default: break
+            }
+            callbackRef.current?.(msg)
         }
-
-        ws.onerror = (e) => console.error('[WS] Connection error:', e)
-    }, [token, onMessage, _queueAudio])
-
+        ws.onclose = e => {
+            if (wsRef.current !== ws) return
+            clearTimeout(handshakeTimerRef.current); clearTimeout(slowTimerRef.current)
+            readyRef.current = false; stopMic(); clearPlayback(); setConnected(false); setIsAiThinking(false)
+            if (!activeRef.current) return
+            if (e.code === 4001) { setConnectionState('failed'); report('auth', 'Your sign-in has expired. End this round, download your transcript, and sign in again.'); return }
+            setConnectionState('reconnecting')
+            const delay = backoffRef.current; backoffRef.current = Math.min(delay * 2, 30000)
+            reconnectRef.current = setTimeout(() => connectRef.current?.(lastConfigRef.current), delay)
+        }
+        ws.onerror = () => { /* onclose owns retry; slow handshakes have a separate notice. */ }
+    }, [queueAudio, startMic, stopMic, clearPlayback, report])
+    connectRef.current = connect
     const disconnect = useCallback(() => {
-        console.log('[WS] Disconnecting manually...')
-        intentionalCloseRef.current = true
-        wsRef.current?.close()
-        _stopMicInternal()
-    }, [_stopMicInternal])
-
-    const sendMessage = useCallback((json) => {
-        if (wsRef.current?.readyState === WebSocket.OPEN) {
-            wsRef.current.send(JSON.stringify(json))
-        } else {
-            pendingMessagesRef.current.push(json)
-            console.warn('[WS] sendMessage queued — WS not open')
-        }
-    }, [])
-
-    // ── High-Level Debate Controls ────────────────────────────────
-    const startDebate = useCallback(async (config) => {
-        setNotes([])
-        setTips([])
-        setTranscript([])
-        setIsAiThinking(false)
-
-        // 1. Prime AudioContext during user click gesture
-        await primeAudio()
-
-        // 2. Open WebSocket and send setup handshake
-        connect(config)
-
-        // 3. Request and start mic access during user click gesture
-        try {
-            await startMic()
-        } catch (e) {
-            console.warn('[Voice] Failed to start mic automatically:', e)
-        }
-    }, [primeAudio, connect, startMic])
-
-    const endDebate = useCallback(() => {
-        stopMic()
-        disconnect()
-    }, [stopMic, disconnect])
-
-    const toggleMic = useCallback(async () => {
-        if (micActive) {
-            stopMic()
-        } else {
-            await startMic()
-        }
-    }, [micActive, startMic, stopMic])
-
-    const requestHelp = useCallback(() => {
-        sendMessage({ type: 'help_request' })
-    }, [sendMessage])
-
-    // Cleanup on unmount
+        activeRef.current = false; readyRef.current = false
+        clearTimeout(reconnectRef.current); clearTimeout(handshakeTimerRef.current); clearTimeout(slowTimerRef.current)
+        const ws = wsRef.current; wsRef.current = null; ws?.close()
+        stopMic(); clearPlayback(); setConnected(false); setConnectionState('idle'); setIsAiThinking(false)
+    }, [stopMic, clearPlayback])
+    const startDebate = useCallback(config => {
+        disconnect(); activeRef.current = true; everReadyRef.current = false; lastConfigRef.current = config
+        setNotes([]); setTips([]); setTranscript([]); setError(null); setSessionId(null); setSessionRestarted(false); setSlowConnection(false)
+        primeAudio(); connect(config)
+    }, [disconnect, primeAudio, connect])
+    const toggleMic = useCallback(() => { if (micRef.current.stream || micRef.current.pending) stopMic(true); else startMic() }, [startMic, stopMic])
+    const requestHelp = useCallback(() => { if (readyRef.current && wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({ type: 'help_request' })) }, [])
+    const retry = useCallback((allowCapture = true) => {
+        if (!activeRef.current) return
+        if (error?.kind === 'playback') { setError(null); primeAudio() }
+        else if (error?.kind === 'mic' || error?.kind === 'stt') { stopMic(); setError(null); if (allowCapture) startMic() }
+        else if (error?.kind !== 'auth') { stopMic(); clearPlayback(); connect(lastConfigRef.current) }
+    }, [error, primeAudio, startMic, stopMic, clearPlayback, connect])
     useEffect(() => () => {
         disconnect()
-        micCtxRef.current?.close()
-        playCtxRef.current?.close()
+        micCtxRef.current?.close().catch(() => {}); playCtxRef.current?.close().catch(() => {})
+        micCtxRef.current = null; playCtxRef.current = null
     }, [disconnect])
-
-    return {
-        // High-level API expected by App.jsx
-        connected,
-        sessionId,
-        micActive,
-        isUserSpeaking,
-        isAiSpeaking,
-        isAiThinking,
-        notes,
-        tips,
-        transcriptLines: transcript,
-        fullTranscript: transcript,
-        analyserRef,
-        startDebate,
-        endDebate,
-        toggleMic,
-        requestHelp,
-
-        // Low-level primitives
-        connect,
-        disconnect,
-        startMic,
-        stopMic,
-        sendMessage,
-        primeAudio,
-    }
+    return { connected, connectionState, slowConnection, sessionId, micActive, micPending, isUserSpeaking, isAiSpeaking, isAiThinking, notes, tips, transcriptLines: transcript, fullTranscript: transcript, analyserRef, error, sessionRestarted, startDebate, endDebate: disconnect, toggleMic, requestHelp, startMic, stopMic, retry, primeAudio }
 }
 
-// ── Downsample & Buffer Helpers ───────────────────────────────────
-function _downsample(buffer, fromRate, toRate) {
+// Preserve the original PCM format and linear resampling behavior.
+export function downsample(buffer, fromRate, toRate) {
     if (fromRate <= toRate) return buffer
-    const ratio = fromRate / toRate
-    const newLength = Math.floor(buffer.length / ratio)
-    const result = new Float32Array(newLength)
-    for (let i = 0; i < newLength; i++) {
-        const pos = i * ratio
-        const idx = Math.floor(pos)
-        const frac = pos - idx
-        const next = Math.min(idx + 1, buffer.length - 1)
-        result[i] = buffer[idx] * (1 - frac) + buffer[next] * frac
+    const ratio = fromRate / toRate, result = new Float32Array(Math.floor(buffer.length / ratio))
+    for (let i = 0; i < result.length; i++) {
+        const pos = i * ratio, idx = Math.floor(pos), frac = pos - idx
+        result[i] = buffer[idx] * (1 - frac) + buffer[Math.min(idx + 1, buffer.length - 1)] * frac
     }
     return result
 }
-
-function _mergeBuffers(buffers) {
-    const totalLength = buffers.reduce((acc, b) => acc + b.byteLength, 0)
-    const result = new Uint8Array(totalLength)
+export function mergeBuffers(buffers) {
+    const result = new Uint8Array(buffers.reduce((sum, b) => sum + b.byteLength, 0))
     let offset = 0
-    for (const buf of buffers) {
-        result.set(new Uint8Array(buf), offset)
-        offset += buf.byteLength
-    }
+    for (const buffer of buffers) { result.set(new Uint8Array(buffer), offset); offset += buffer.byteLength }
     return result.buffer
 }
