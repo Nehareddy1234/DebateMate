@@ -6,11 +6,10 @@
 
 import { useRef, useMemo } from 'react'
 import { Canvas, useFrame } from '@react-three/fiber'
-import { OrbitControls } from '@react-three/drei'
 import * as THREE from 'three'
 
-const COLOR_AI = new THREE.Color('#38bdf8')      // Sky Blue
-const COLOR_USER = new THREE.Color('#10b981')    // Emerald
+const COLOR_AI = new THREE.Color('#7dd3fc')      // Sky Blue
+const COLOR_USER = new THREE.Color('#6ee7b7')    // Emerald
 const COLOR_IDLE = new THREE.Color('#334155')    // Muted Slate
 
 function AnimatedSphere({ analyserRef, isAiSpeaking, isUserSpeaking }) {
@@ -106,8 +105,9 @@ function AnimatedSphere({ analyserRef, isAiSpeaking, isUserSpeaking }) {
 
 export default function SphereVisualizer({ analyserRef, isAiSpeaking, isUserSpeaking }) {
     return (
-        <div className="w-full h-full relative cursor-grab active:cursor-grabbing">
+        <div className="w-full h-full relative pointer-events-none">
             <Canvas
+                dpr={[1, 1.5]}
                 camera={{ position: [0, 0, 3.2], fov: 46 }}
                 gl={{ antialias: true, alpha: true }}
                 style={{ background: 'transparent' }}
@@ -118,11 +118,7 @@ export default function SphereVisualizer({ analyserRef, isAiSpeaking, isUserSpea
                     isAiSpeaking={isAiSpeaking}
                     isUserSpeaking={isUserSpeaking}
                 />
-                <OrbitControls
-                    enableZoom={false}
-                    enablePan={false}
-                    rotateSpeed={0.5}
-                />
+
             </Canvas>
         </div>
     )

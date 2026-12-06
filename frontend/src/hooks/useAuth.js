@@ -17,6 +17,8 @@ export function useAuth() {
     const [token, setToken] = useState(() => getToken())
     const [user, setUser] = useState(null)
     const [loading, setLoading] = useState(true)
+    const [sessionError, setSessionError] = useState('')
+    const [sessionAttempt, setSessionAttempt] = useState(0)
 
     // Fetch wrapper that injects the bearer token and logs the user out on 401
     const authFetch = useCallback(async (url, options = {}) => {
@@ -42,24 +44,40 @@ export function useAuth() {
             setLoading(false)
             return
         }
-        fetch(formatUrl('/auth/me'), { headers: { Authorization: `Bearer ${currentToken}` } })
-            .then((r) => (r.ok ? r.json() : Promise.reject(new Error('unauthorized'))))
+        const controller = new AbortController()
+        let disposed = false
+        setLoading(true)
+        setSessionError('')
+        const timer = setTimeout(() => controller.abort(), 65000)
+        fetch(formatUrl('/auth/me'), { signal: controller.signal, headers: { Authorization: `Bearer ${currentToken}` } })
+            .then((r) => {
+                if (r.status === 401) throw new Error('unauthorized')
+                if (!r.ok) throw new Error('unavailable')
+                return r.json()
+            })
             .then((userData) => {
+                if (disposed || getToken() !== currentToken) return
                 setUser(userData)
                 setToken(currentToken)
             })
-            .catch(() => {
-                localStorage.removeItem(TOKEN_KEY)
-                setToken(null)
-                setUser(null)
+            .catch((error) => {
+                if (disposed || getToken() !== currentToken) return
+                if (error.message === 'unauthorized') {
+                    localStorage.removeItem(TOKEN_KEY)
+                    setToken(null)
+                    setUser(null)
+                } else setSessionError('The server may be waking up, or your connection may be offline. Your sign-in is still stored. Try again.')
             })
-            .finally(() => setLoading(false))
-    }, [])
+            .finally(() => { clearTimeout(timer); if (!disposed) setLoading(false) })
+        return () => { disposed = true; clearTimeout(timer); controller.abort() }
+    }, [sessionAttempt])
 
     const _store = (data) => {
         localStorage.setItem(TOKEN_KEY, data.access_token)
         setToken(data.access_token)
         setUser(data.user)
+        setSessionError('')
+        setLoading(false)
         return data.user
     }
 
@@ -126,7 +144,7 @@ export function useAuth() {
         setUser(null)
     }, [])
 
-    return { token, user, loading, login, register, resetPassword, changePassword, logout, authFetch }
+    return { token, user, loading, sessionError, retrySession: () => setSessionAttempt(n => n + 1), login, register, resetPassword, changePassword, logout, authFetch }
 }
 
 

@@ -43,7 +43,6 @@ export default function AuthScreen({ onLogin, onRegister, onResetPassword, initi
     const [email, setEmail] = useState('')
     const [password, setPassword] = useState('')
     const [confirmPassword, setConfirmPassword] = useState('')
-    const [rememberMe, setRememberMe] = useState(true)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState(null)
     const [successMessage, setSuccessMessage] = useState(null)
@@ -131,6 +130,7 @@ export default function AuthScreen({ onLogin, onRegister, onResetPassword, initi
                         <button
                             type="button"
                             onClick={() => setMode('login')}
+                            aria-pressed={mode === 'login'}
                             className={`flex-1 py-2 rounded-lg text-xs font-semibold transition-all ${
                                 mode === 'login'
                                     ? 'bg-white text-slate-900 shadow-md scale-[1.01]'
@@ -142,6 +142,7 @@ export default function AuthScreen({ onLogin, onRegister, onResetPassword, initi
                         <button
                             type="button"
                             onClick={() => setMode('register')}
+                            aria-pressed={mode === 'register'}
                             className={`flex-1 py-2 rounded-lg text-xs font-semibold transition-all ${
                                 mode === 'register'
                                     ? 'bg-white text-slate-900 shadow-md scale-[1.01]'
@@ -171,7 +172,7 @@ export default function AuthScreen({ onLogin, onRegister, onResetPassword, initi
 
                 {/* Error Banner */}
                 {error && (
-                    <div className="p-3.5 mb-5 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-start gap-2.5 animate-shake">
+                    <div role="alert" className="p-3.5 mb-5 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-start gap-2.5 animate-shake">
                         <span className="text-sm mt-0.5">⚠️</span>
                         <div className="flex-1 leading-relaxed">{error}</div>
                     </div>
@@ -179,7 +180,7 @@ export default function AuthScreen({ onLogin, onRegister, onResetPassword, initi
 
                 {/* Success Banner */}
                 {successMessage && (
-                    <div className="p-3.5 mb-5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-xs flex items-start gap-2.5 animate-fadeIn">
+                    <div role="status" className="p-3.5 mb-5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-xs flex items-start gap-2.5 animate-fadeIn">
                         <span className="text-sm mt-0.5">✅</span>
                         <div className="flex-1 leading-relaxed">{successMessage}</div>
                     </div>
@@ -372,15 +373,7 @@ export default function AuthScreen({ onLogin, onRegister, onResetPassword, initi
                     {/* Remember me & Forgot Password Options */}
                     {mode === 'login' && (
                         <div className="flex items-center justify-between pt-1">
-                            <label className="flex items-center gap-2 cursor-pointer text-xs text-slate-400 select-none">
-                                <input
-                                    type="checkbox"
-                                    checked={rememberMe}
-                                    onChange={(e) => setRememberMe(e.target.checked)}
-                                    className="w-3.5 h-3.5 rounded bg-slate-900 border-white/[0.15] text-sky-500 focus:ring-0 focus:ring-offset-0"
-                                />
-                                <span>Remember me</span>
-                            </label>
+                            <span className="text-xs text-slate-400">Sign-in stays on this device</span>
                             <button
                                 type="button"
                                 onClick={() => setMode('reset')}

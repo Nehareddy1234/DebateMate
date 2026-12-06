@@ -20,8 +20,8 @@ const features = [
         tag: 'Active Guidance',
     },
     {
-        title: 'Saved Transcripts & Notes',
-        description: 'Every round, timestamped turn, and coaching takeaway is automatically saved so you can review your progression and refine your speaking style.',
+        title: 'Saved Transcripts',
+        description: 'Save your completed turns at the end of a round, or download your transcript to reflect on your arguments.',
         icon: '📑',
         tag: 'Archive',
     },
@@ -82,7 +82,7 @@ export default function LandingPage({ onGetStarted, onLogin }) {
                 {/* Clean Sub-badge */}
                 <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/[0.04] border border-white/[0.08] text-xs font-medium text-slate-400 mb-8">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                    <span>Real-time voice sparring with Gemini & Deepgram</span>
+                    <span>A practice room for your next great argument</span>
                 </div>
 
                 {/* Hero Headline */}

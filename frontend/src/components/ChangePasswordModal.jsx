@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import Dialog from './Dialog'
 
 function calculatePasswordStrength(pass) {
     if (!pass) return { score: 0, label: '', color: 'bg-slate-700' }
@@ -34,15 +35,8 @@ export default function ChangePasswordModal({ isOpen, onClose, onChangePassword 
         }
     }, [isOpen])
 
-    useEffect(() => {
-        const handleKeyDown = (e) => {
-            if (e.key === 'Escape' && isOpen) onClose()
-        }
-        window.addEventListener('keydown', handleKeyDown)
-        return () => window.removeEventListener('keydown', handleKeyDown)
-    }, [isOpen, onClose])
-
-    if (!isOpen) return null
+    const closeTimer = useRef(null)
+    useEffect(() => () => clearTimeout(closeTimer.current), [isOpen])
 
     const strength = calculatePasswordStrength(newPassword)
     const passwordsMatch = newPassword && confirmPassword && newPassword === confirmPassword
@@ -65,7 +59,7 @@ export default function ChangePasswordModal({ isOpen, onClose, onChangePassword 
         try {
             await onChangePassword(oldPassword, newPassword)
             setSuccess(true)
-            setTimeout(() => {
+            closeTimer.current = setTimeout(() => {
                 onClose()
             }, 1500)
         } catch (err) {
@@ -76,42 +70,18 @@ export default function ChangePasswordModal({ isOpen, onClose, onChangePassword 
     }
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm overflow-y-auto animate-fadeIn">
-            <div
-                className="w-full max-w-md my-auto human-panel p-6 sm:p-7 border border-white/[0.1] shadow-2xl relative"
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="change-password-title"
-            >
-                {/* Header */}
-                <div className="flex items-center justify-between pb-3.5 mb-4 border-b border-white/[0.08]">
-                    <div className="flex items-center gap-2">
-                        <div className="w-7 h-7 rounded-lg bg-sky-500/10 border border-sky-500/30 flex items-center justify-center text-sky-400 font-bold text-xs">
-                            🔒
-                        </div>
-                        <h2 id="change-password-title" className="text-sm font-semibold text-slate-100">
-                            Change Password
-                        </h2>
-                    </div>
-                    <button
-                        onClick={onClose}
-                        className="text-slate-400 hover:text-slate-200 text-sm font-medium p-1 rounded-md hover:bg-white/[0.05] transition-colors"
-                        aria-label="Close modal"
-                    >
-                        ✕
-                    </button>
-                </div>
-
+        <Dialog open={isOpen} onClose={onClose} title="Change password">
+            <div>
                 {/* Alerts */}
                 {error && (
-                    <div className="p-3 mb-4 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center gap-2">
+                    <div role="status" className="p-3 mb-4 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center gap-2">
                         <span>⚠️</span>
                         <span>{error}</span>
                     </div>
                 )}
 
                 {success && (
-                    <div className="p-3 mb-4 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-xs flex items-center gap-2">
+                    <div role="status" className="p-3 mb-4 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-xs flex items-center gap-2">
                         <span>✅</span>
                         <span>Password successfully changed! Closing...</span>
                     </div>
@@ -252,6 +222,6 @@ export default function ChangePasswordModal({ isOpen, onClose, onChangePassword 
                     </div>
                 </form>
             </div>
-        </div>
+        </Dialog>
     )
 }
